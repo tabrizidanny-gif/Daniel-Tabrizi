@@ -1,0 +1,175 @@
+---
+title: "econ final project"
+format: html
+editor: visual
+---
+
+## Quarto
+
+Quarto enables you to weave together content and executable code into a finished document. To learn more about Quarto see <https://quarto.org>.
+
+## Running Code
+
+When you click the **Render** button a document will be generated that includes both content and the output of embedded code. You can embed code like this:
+
+```{r}
+1 + 1
+```
+
+You can add options to executable code like this
+
+```{r}
+#| echo: false
+2 * 2
+```
+
+The `echo: false` option disables the printing of code (only output is displayed).
+
+```{r}
+# Load tidyverse (install first if you haven't: install.packages("tidyverse"))
+library(tidyverse)
+
+# Load the CSV file (you can select it interactively with file.choose() so you don't have to type the folder path)
+lfs_raw <- read_csv(file.choose(), show_col_types = FALSE)
+
+# Check how many rows and columns loaded
+dim(lfs_raw)
+
+# Find the exact column names for wages, immigration, education, age, province, weights, and employment status
+grep("HRLY|EARN|IMMIG|EDUC|AGE|PROV|FINALWT|LFSSTAT|COWMAIN", names(lfs_raw), value = TRUE, ignore.case = TRUE)
+```
+
+```{r}
+# 1. Print all column names in the dataset so we can verify exact spelling
+names(lfs_raw)
+
+# 2. Check frequency counts for employment status, class of worker, immigrant status, education, age, and province
+table(lfs_raw$LFSSTAT, useNA = "ifany")
+table(lfs_raw$COWMAIN, useNA = "ifany")
+table(lfs_raw$IMMIG, useNA = "ifany")
+table(lfs_raw$EDUC, useNA = "ifany")
+table(lfs_raw$AGE_12, useNA = "ifany")
+table(lfs_raw$PROV, useNA = "ifany")
+
+# 3. Check summary statistics (min, median, max, NAs) for hourly wages and survey weights
+summary(lfs_raw$HRLYEARN)
+summary(lfs_raw$FINALWT)
+```
+
+```{r}
+lfs_clean <- lfs_raw %>%
+  # 1. Keep only currently employed paid employees with positive hourly wages
+  filter(
+    LFSSTAT %in% c(1, 2),
+    COWMAIN %in% c(1, 2),
+    !is.na(HRLYEARN),
+    HRLYEARN > 0
+  ) %>%
+  mutate(
+    # 2. Convert HRLYEARN from cents to dollars and take natural log
+    hourly_wage = HRLYEARN / 100,
+    ln_wage = log(hourly_wage),
+    
+    # 3. Immigrant status: 1 = Immigrant (IMMIG 1 or 2), 0 = Canadian-born/Non-immigrant (IMMIG 3)
+    # (Double-check IMMIG in your codebook to confirm 1 & 2 = immigrants, 3 = non-immigrants)
+    immigrant = case_when(
+      IMMIG %in% c(1, 2) ~ 1,
+      IMMIG == 3         ~ 0,
+      TRUE               ~ NA_real_
+    ),
+    
+    # 4. Education dummy: 1 = University-educated (Bachelor's = 5, Above Bachelor's = 6), 0 = Below Bachelor's (0-4)
+    educated = case_when(
+      EDUC %in% c(5, 6)       ~ 1,
+      EDUC %in% c(0, 1, 2, 3, 4) ~ 0,
+      TRUE                    ~ NA_real_
+    ),
+    
+    # 5. Approximate years of schooling for Potential Experience = Age - Schooling - 6
+    yrs_school = case_when(
+      EDUC == 0 ~ 8,    # 0 to 8 years
+      EDUC == 1 ~ 10,   # Some high school
+      EDUC == 2 ~ 12,   # High school graduate
+      EDUC == 3 ~ 13,   # Some postsecondary
+      EDUC == 4 ~ 14,   # Postsecondary certificate/diploma
+      EDUC == 5 ~ 16,   # Bachelor's degree
+      EDUC == 6 ~ 18,   # Above bachelor's degree
+      TRUE      ~ NA_real_
+    ),
+    
+    # 6. Age bracket midpoints (using as.numeric(AGE_12) so "01" -> 1, etc.)
+    age_mid = case_when(
+      as.numeric(AGE_12) == 1  ~ 17,   # 15-19
+      as.numeric(AGE_12) == 2  ~ 22,   # 20-24
+      as.numeric(AGE_12) == 3  ~ 27,   # 25-29
+      as.numeric(AGE_12) == 4  ~ 32,   # 30-34
+      as.numeric(AGE_12) == 5  ~ 37,   # 35-39
+      as.numeric(AGE_12) == 6  ~ 42,   # 40-44
+      as.numeric(AGE_12) == 7  ~ 47,   # 45-49
+      as.numeric(AGE_12) == 8  ~ 52,   # 50-54
+      as.numeric(AGE_12) == 9  ~ 57,   # 55-59
+      as.numeric(AGE_12) == 10 ~ 62,   # 60-64
+      as.numeric(AGE_12) == 11 ~ 67,   # 65-69
+      as.numeric(AGE_12) == 12 ~ 72,   # 70+
+      TRUE                     ~ NA_real_
+    ),
+    
+    # 7. Potential experience and potential experience squared
+    pot_exp = pmax(age_mid - yrs_school - 6, 0),
+    pot_exp_sq = pot_exp^2,
+    
+    # 8. Province as a categorical factor (with Ontario = 35 or NL = 10 as reference)
+    prov_f = factor(PROV)
+  ) %>%
+  # 9. Drop any remaining missing values on regression variables
+  filter(
+    !is.na(ln_wage),
+    !is.na(immigrant),
+    !is.na(educated),
+    !is.na(pot_exp),
+    !is.na(prov_f),
+    !is.na(FINALWT)
+  )
+
+# Check sample size and cell counts across your 4 groups
+cat("Final analytical sample size (N):", nrow(lfs_clean), "\n")
+lfs_clean %>%
+  count(immigrant, educated)
+
+```
+
+```{r}
+library(car)
+library(sandwich)
+
+# 1. Estimate the regression with explicit main effects and interaction term
+model_wage <- lm(
+  ln_wage ~ immigrant + educated + immigrant:educated + pot_exp + pot_exp_sq + prov_f,
+  data = lfs_clean,
+  weights = FINALWT
+)
+
+# 2. Compute heteroskedasticity-robust (HC1) standard errors
+robust_vcov <- vcovHC(model_wage, type = "HC1")
+robust_se   <- sqrt(diag(robust_vcov))
+est         <- coef(model_wage)
+t_stat      <- est / robust_se
+p_val       <- 2 * pt(-abs(t_stat), df = df.residual(model_wage))
+
+# 3. Print the exact coefficient table (identical to coeftest)
+results_table <- cbind(
+  Estimate     = est,
+  `Std. Error` = robust_se,
+  `t value`    = t_stat,
+  `Pr(>|t|)`   = p_val
+)
+print(round(results_table, 5))
+
+# 4. Hypothesis 1: H0: beta_3 (immigrant:educated) = 0
+linearHypothesis(model_wage, "immigrant:educated = 0", vcov. = robust_vcov)
+
+# 5. Hypothesis 2: H0: beta_1 (immigrant) = 0
+linearHypothesis(model_wage, "immigrant = 0", vcov. = robust_vcov)
+
+
+```
